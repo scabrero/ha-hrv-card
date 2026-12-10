@@ -1,8 +1,23 @@
 //#region src/hrv-card.ts
+var FAN_SET_SPEED = 1;
+var FAN_PRESET_MODE = 8;
+function fanEntityWithoutSpeed(hass, entityId) {
+	if (typeof entityId !== "string" || !entityId.startsWith("fan.")) return false;
+	const entity = hass?.states?.[entityId];
+	if (!entity) return false;
+	return (Number(entity.attributes?.supported_features || 0) & FAN_SET_SPEED) === 0;
+}
+function fanEntityWithPresets(hass, entityId) {
+	if (typeof entityId !== "string" || !entityId.startsWith("fan.")) return false;
+	const entity = hass?.states?.[entityId];
+	if (!entity) return false;
+	return (Number(entity.attributes?.supported_features || 0) & FAN_PRESET_MODE) !== 0 && Array.isArray(entity.attributes?.preset_modes) && entity.attributes.preset_modes.length > 0;
+}
 var HRVCard = class extends HTMLElement {
 	static getStubConfig(_hass, entities = []) {
 		const entityIds = Array.isArray(entities) ? entities.map((entity) => typeof entity === "string" ? entity : entity?.entity_id).filter(Boolean) : [];
 		const findEntity = (patterns, fallback) => entityIds.find((entityId) => patterns.some((pattern) => entityId.includes(pattern))) || fallback;
+		const presetFan = entityIds.find((entityId) => fanEntityWithPresets(_hass, entityId));
 		return {
 			entities: {
 				outdoor_temperature: findEntity([
@@ -41,7 +56,7 @@ var HRVCard = class extends HTMLElement {
 					"luftfugtighed"
 				], "sensor.humidity"),
 				bypass: findEntity(["bypass_damper", "bypass"], "cover.dantherm_bypass_damper"),
-				mode: findEntity([
+				mode: presetFan || findEntity([
 					"operation_selection",
 					"operation_mode",
 					"op_mode",
@@ -147,13 +162,20 @@ var HRVCard = class extends HTMLElement {
 				...config.appearance || {}
 			}
 		};
+		this._removeUnsupportedLevelEntity();
 		this._lastRenderSignature = "";
 		this._render();
 	}
 	set hass(hass) {
 		this._hass = hass;
+		this._removeUnsupportedLevelEntity();
 		if (this._renderSignature() === this._lastRenderSignature) return;
 		this._render();
+	}
+	_removeUnsupportedLevelEntity() {
+		if (!this._hass || !fanEntityWithoutSpeed(this._hass, this._config?.entities?.level)) return;
+		if (!this._config?.entities) return;
+		delete this._config.entities.level;
 	}
 	getCardSize() {
 		const measuredHeight = (this.shadowRoot?.querySelector("ha-card"))?.getBoundingClientRect?.().height;
@@ -222,7 +244,9 @@ var HRVCard = class extends HTMLElement {
 				entityId,
 				entity?.state ?? "",
 				entity?.attributes?.unit_of_measurement ?? "",
-				Array.isArray(entity?.attributes?.options) ? entity.attributes.options.join("|") : ""
+				Array.isArray(entity?.attributes?.options) ? entity.attributes.options.join("|") : "",
+				entity?.attributes?.preset_mode ?? "",
+				Array.isArray(entity?.attributes?.preset_modes) ? entity.attributes.preset_modes.join("|") : ""
 			].join(":");
 		});
 		return JSON.stringify({
@@ -371,6 +395,10 @@ var HRVCard = class extends HTMLElement {
 		return text.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim().replace(/\b\p{L}/gu, (letter) => letter.toLocaleUpperCase(this._language() === "da" ? "da-DK" : "en-US"));
 	}
 	_formatSelectState(key) {
+		if (key === "mode" && fanEntityWithPresets(this._hass, this._entityId(key))) {
+			const presetMode = this._entity(key)?.attributes?.preset_mode;
+			if (typeof presetMode === "string" && presetMode) return this._humanizeState(presetMode);
+		}
 		return this._formatDisplayState(key);
 	}
 	_escapeHtml(value) {
@@ -733,6 +761,26 @@ var HRVCard = class extends HTMLElement {
         <span>${this._escapeHtml(label)}</span>
         <strong>${this._escapeHtml(value)}</strong>
       </button>
+    `;
+	}
+	_modeBadge() {
+		const entityId = this._entityId("mode");
+		if (!fanEntityWithPresets(this._hass, entityId)) return this._badge(this._t("mode"), this._formatSelectState("mode"), "mode");
+		const entity = this._entity("mode");
+		const presetModes = entity?.attributes?.preset_modes || [];
+		const currentPreset = entity?.attributes?.preset_mode || "";
+		const options = presetModes.map((preset) => `
+      <option value="${this._escapeHtml(preset)}"${preset === currentPreset ? " selected" : ""}>
+        ${this._escapeHtml(this._humanizeState(preset))}
+      </option>
+    `).join("");
+		return `
+      <div class="badge preset-badge">
+        <span>${this._escapeHtml(this._t("mode"))}</span>
+        <select data-preset-entity="${this._escapeHtml(entityId)}" aria-label="${this._escapeHtml(this._t("mode"))}">
+          ${options}
+        </select>
+      </div>
     `;
 	}
 	_svgEntityAttrs(entityKey, extraClass = "") {
@@ -1176,6 +1224,21 @@ var HRVCard = class extends HTMLElement {
           text-overflow: ellipsis;
         }
 
+        .badge select {
+          width: 100%;
+          max-width: 100%;
+          margin-top: 2px;
+          border: 0;
+          border-radius: 4px;
+          background: transparent;
+          color: var(--hrv-text) !important;
+          font: inherit;
+          font-size: 12px;
+          font-weight: 700;
+          text-align: center;
+          cursor: pointer;
+        }
+
       </style>
 
       <ha-card>
@@ -1226,8 +1289,8 @@ var HRVCard = class extends HTMLElement {
 
           ${hasBadges ? `
             <div class="badges">
-              ${this._badge(this._t("mode"), this._formatSelectState("mode"), "mode")}
-              ${this._badge(this._t("level"), this._formatSelectState("level"), "level")}
+              ${this._modeBadge()}
+              ${this._entityId("level") && !fanEntityWithoutSpeed(this._hass, this._entityId("level")) ? this._badge(this._t("level"), this._formatSelectState("level"), "level") : ""}
               ${this._badge(this._t("humidity"), this._formatNumber("humidity", 0, "%"), "humidity")}
             </div>
           ` : ""}
@@ -1241,6 +1304,16 @@ var HRVCard = class extends HTMLElement {
 					event.preventDefault();
 					this._fireMoreInfo(element.dataset.entity);
 				}
+			});
+		});
+		this.shadowRoot.querySelectorAll("[data-preset-entity]").forEach((element) => {
+			element.addEventListener("change", (event) => {
+				const presetMode = event.target?.value;
+				if (!presetMode) return;
+				this._hass?.callService?.("fan", "set_preset_mode", {
+					entity_id: element.dataset.presetEntity,
+					preset_mode: presetMode
+				});
 			});
 		});
 	}
@@ -1262,6 +1335,7 @@ var HRVCardEditor = class extends HTMLElement {
 	}
 	_formData() {
 		const entities = this._config?.entities || {};
+		const level = fanEntityWithoutSpeed(this._hass, entities.level) ? void 0 : entities.level;
 		const labels = this._config?.labels || {};
 		const appearance = this._config?.appearance || {};
 		const thresholds = this._config?.temperature_thresholds || {};
@@ -1278,7 +1352,7 @@ var HRVCardEditor = class extends HTMLElement {
 			humidity: entities.humidity,
 			bypass: entities.bypass,
 			mode: entities.mode,
-			level: entities.level,
+			level,
 			co2: entities.co2,
 			filter_days: entities.filter_days,
 			alarm: entities.alarm,
@@ -1381,6 +1455,48 @@ var HRVCardEditor = class extends HTMLElement {
 		return translations[this._language()]?.[key] || translations.en[key] || key;
 	}
 	_schema() {
+		const optionalEntities = [
+			{
+				name: "heat_recovery",
+				selector: { entity: { domain: "sensor" } }
+			},
+			{
+				name: "humidity",
+				selector: { entity: { domain: "sensor" } }
+			},
+			{
+				name: "bypass",
+				selector: { entity: {} }
+			},
+			{
+				name: "mode",
+				selector: { entity: {} }
+			},
+			...fanEntityWithoutSpeed(this._hass, this._config?.entities?.level) ? [] : [{
+				name: "level",
+				selector: { entity: {} }
+			}],
+			{
+				name: "co2",
+				selector: { entity: { domain: "sensor" } }
+			},
+			{
+				name: "filter_days",
+				selector: { entity: {} }
+			},
+			{
+				name: "alarm",
+				selector: { entity: { domain: ["sensor", "binary_sensor"] } }
+			},
+			{
+				name: "fan1_rpm",
+				selector: { entity: { domain: "sensor" } }
+			},
+			{
+				name: "fan2_rpm",
+				selector: { entity: { domain: "sensor" } }
+			}
+		];
 		return [
 			{
 				type: "expandable",
@@ -1507,48 +1623,7 @@ var HRVCardEditor = class extends HTMLElement {
 				title: this._t("optional_entities"),
 				flatten: true,
 				icon: "mdi:tune-variant",
-				schema: [
-					{
-						name: "heat_recovery",
-						selector: { entity: { domain: "sensor" } }
-					},
-					{
-						name: "humidity",
-						selector: { entity: { domain: "sensor" } }
-					},
-					{
-						name: "bypass",
-						selector: { entity: {} }
-					},
-					{
-						name: "mode",
-						selector: { entity: {} }
-					},
-					{
-						name: "level",
-						selector: { entity: {} }
-					},
-					{
-						name: "co2",
-						selector: { entity: { domain: "sensor" } }
-					},
-					{
-						name: "filter_days",
-						selector: { entity: {} }
-					},
-					{
-						name: "alarm",
-						selector: { entity: { domain: ["sensor", "binary_sensor"] } }
-					},
-					{
-						name: "fan1_rpm",
-						selector: { entity: { domain: "sensor" } }
-					},
-					{
-						name: "fan2_rpm",
-						selector: { entity: { domain: "sensor" } }
-					}
-				]
+				schema: optionalEntities
 			},
 			{
 				type: "expandable",
@@ -1591,6 +1666,7 @@ var HRVCardEditor = class extends HTMLElement {
 	_valueChanged(event) {
 		event.stopPropagation();
 		const value = event.detail.value || {};
+		if (fanEntityWithoutSpeed(this._hass, value.level)) delete value.level;
 		const thresholdValue = (key, fallback) => {
 			const parsed = Number.parseFloat(value[key]);
 			return Number.isFinite(parsed) ? parsed : fallback;
@@ -1670,7 +1746,9 @@ var HRVCardEditor = class extends HTMLElement {
 			form.computeLabel = (schema) => this._computeLabel(schema);
 			form.addEventListener("value-changed", (event) => this._valueChanged(event));
 		}
-		const schemaCacheKey = `${this._language()}:2.3.13`;
+		const language = this._language();
+		const levelEntityId = this._config?.entities?.level || "";
+		const schemaCacheKey = `${language}:2.3.13:${levelEntityId}:${(levelEntityId ? this._hass?.states?.[levelEntityId]?.attributes?.supported_features : "") ?? ""}`;
 		if (!this._schemaCache || this._schemaCacheKey !== schemaCacheKey) {
 			this._schemaCache = this._schema();
 			this._schemaCacheKey = schemaCacheKey;
